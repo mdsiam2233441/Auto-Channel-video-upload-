@@ -4,6 +4,7 @@
 Only publish videos you own or have permission to republish.
 """
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -45,6 +46,7 @@ load_env()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_ID", "").split(",") if x.strip().isdigit()}
 BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")   # optional Local Bot API server
+BACKUP_CHANNEL_ID = os.getenv("BACKUP_CHANNEL_ID", "").strip()   # optional backup channel
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 RAM_TOTAL_GB = float(os.getenv("RAM_TOTAL_GB") or 3)    # your plan or phone RAM
 DOWNLOAD_LIMIT = (2000 if BOT_API_URL else 20) * 1024 * 1024
@@ -778,6 +780,248 @@ def interrupt(job_id):
     run("UPDATE job_targets SET status='unknown' WHERE job_id=? AND status='sending'", job_id)
     set_job(job_id, status="interrupted")
 
+# --------------------------------------------------------------------------- backup / restore
+
+BACKUP_PREFIX = "bot_backup"
+BACKUP_KEYS = ("default_enabled", "turbo", "batch_selected", "backup_channel")
+
+
+def build_backup():
+    """Channels, settings and thumbnails as JSON bytes. The bot token is never included."""
+    data = {
+        "app": BACKUP_PREFIX,
+        "created": time.time(),
+        "channels": [[c["chat_id"], c["title"]] for c in channels()],
+        "settings": {r["key"]: r["value"] for r in q("SELECT * FROM settings")
+                     if r["key"] in BACKUP_KEYS},
+        "thumbnails": [[r["name"], base64.b64encode(r["thumb"]).decode(),
+                        base64.b64encode(r["cover"]).decode()]
+                       for r in q("SELECT * FROM thumbnails")],
+    }
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
+def parse_backup(raw: bytes):
+    """Check the whole file before anything is written."""
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+        if data["app"] != BACKUP_PREFIX:
+            raise ValueError
+        return {
+            "created": float(data["created"]),
+            "channels": [(int(i), str(t)) for i, t in data["channels"]],
+            "settings": {k: str(v) for k, v in data["settings"].items() if k in BACKUP_KEYS},
+            "thumbnails": [(str(n), base64.b64decode(a, validate=True), base64.b64decode(b, validate=True))
+                           for n, a, b in data["thumbnails"]],
+        }
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("এটি সঠিক ব্যাকআপ ফাইল নয়।") from None
+
+
+def apply_backup(data):
+    """Merge: adds or updates, never deletes a channel that is already saved."""
+    with db:          # all or nothing
+        db.executemany("INSERT OR REPLACE INTO channels VALUES(?,?)", data["channels"])
+        db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)", list(data["settings"].items()))
+        db.executemany("INSERT OR REPLACE INTO thumbnails VALUES(?,?,?)", data["thumbnails"])
+
+
+def backup_channel():
+    """The backup channel ID (set in the bot, or in BACKUP_CHANNEL_ID), or None."""
+    value = setting("backup_channel") or BACKUP_CHANNEL_ID
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+def bot_summary(bot):
+    """Short bot information for the backup file caption (no token)."""
+    total = q1("SELECT COUNT(*) AS n FROM jobs")["n"]
+    sent = q1("SELECT COUNT(*) AS n FROM job_targets WHERE status='success'")["n"]
+    failed = q1("SELECT COUNT(*) AS n FROM job_targets WHERE status='failed'")["n"]
+    has = bool(q1("SELECT 1 FROM thumbnails WHERE name='default'"))
+    return (f"💾 Backup — {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n\n"
+            f"🤖 Bot: {bot.first_name}\n"
+            f"👤 Username: @{bot.username}\n"
+            f"🔗 Link: https://t.me/{bot.username}\n"
+            f"🆔 Bot ID: {bot.id}\n\n"
+            f"📢 Channels: {len(channels())}\n"
+            f"🎬 Total videos: {total}\n"
+            f"✅ Sent posts: {sent}\n"
+            f"❌ Failed posts: {failed}\n"
+            f"🖼 Default thumbnail: {'saved' if has else 'not set'}\n"
+            f"⚡ Turbo: {'ON' if setting('turbo', '0') == '1' else 'OFF'}\n\n"
+            "এই ফাইলটি মুছবেন না।")[:1024]
+
+
+async def channel_details(bot):
+    """One block per upload channel, with its link when the channel is public."""
+    blocks = []
+    for number, c in enumerate(channels(), 1):
+        try:
+            chat = await bot.get_chat(c["chat_id"])
+            link = f"https://t.me/{chat.username}" if chat.username else "প্রাইভেট চ্যানেল"
+        except TelegramError:
+            link = "লিংক পাওয়া যায়নি"
+        blocks.append(f"{number}. {c['title']}\n🆔 {c['chat_id']}\n🔗 {link}")
+    return blocks
+
+
+async def send_channel_list(bot, dest, reply_to):
+    text = "📋 চ্যানেল তালিকা"
+    for block in await channel_details(bot):
+        if len(text) + len(block) > 3500:      # Telegram message limit
+            await bot.send_message(dest, text, disable_notification=True,
+                                   disable_web_page_preview=True)
+            text = "📋 চ্যানেল তালিকা (বাকি অংশ)"
+        text += "\n\n" + block
+    await bot.send_message(dest, text, reply_to_message_id=reply_to, disable_notification=True,
+                           disable_web_page_preview=True)
+
+
+async def send_backup(bot, dest):
+    """Send the backup file to a chat and pin it, so a restarted bot can find it again."""
+    name = f"{BACKUP_PREFIX}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    sent = await bot.send_document(
+        dest, document=build_backup(), filename=name, disable_notification=True,
+        caption=bot_summary(bot))
+    try:
+        await bot.pin_chat_message(dest, sent.message_id, disable_notification=True)
+        old = setting(f"backupmsg:{dest}")
+        if old:
+            await bot.unpin_chat_message(dest, int(old))
+    except TelegramError as e:
+        log.warning("Could not pin backup: %s", e)
+    set_setting(f"backupmsg:{dest}", sent.message_id)
+    if channels():
+        try:
+            await send_channel_list(bot, dest, sent.message_id)
+        except TelegramError as e:
+            log.warning("Could not send channel list: %s", e)
+
+
+async def deliver_backup(bot):
+    """Backup channel first; the admins get the file if there is none or it fails."""
+    dest = backup_channel()
+    if dest:
+        try:
+            await send_backup(bot, dest)
+            return "✅ ব্যাকআপ চ্যানেলে পাঠানো হয়েছে।"
+        except TelegramError as e:
+            log.warning("Backup channel failed: %s", e)
+    for admin_id in ADMIN_IDS:
+        try:
+            if dest:
+                await bot.send_message(admin_id, "⚠️ ব্যাকআপ চ্যানেলে পাঠানো যায়নি, তাই এখানে পাঠাচ্ছি।")
+            await send_backup(bot, admin_id)
+        except TelegramError as e:
+            log.warning("Backup failed: %s", e)
+    return "💾 ব্যাকআপ ফাইল অ্যাডমিন চ্যাটে পাঠানোর চেষ্টা করা হয়েছে।"
+
+
+async def auto_backup(bot):
+    """Called after every change."""
+    await deliver_backup(bot)
+
+
+async def set_backup_channel(update, context, ref):
+    try:
+        chat = await context.bot.get_chat(ref)
+    except TelegramError as e:
+        await update.effective_message.reply_text(f"❌ Invalid channel: {e}\nবটকে আগে অ্যাডমিন করুন।")
+        return
+    if chat.type != "channel":
+        await update.effective_message.reply_text("❌ এটি চ্যানেল নয়।")
+        return
+    ok, reason = await check_permission(context.bot, chat.id)
+    if not ok:
+        await update.effective_message.reply_text(f"❌ {chat.title}: {reason}")
+        return
+    if q1("SELECT 1 FROM channels WHERE chat_id=?", chat.id):
+        await update.effective_message.reply_text(
+            "❌ এটি আপলোড চ্যানেল। ব্যাকআপের জন্য আলাদা প্রাইভেট চ্যানেল দিন।")
+        return
+    set_setting("backup_channel", chat.id)
+    context.user_data.pop("await", None)
+    await update.effective_message.reply_text(
+        f"✅ Backup channel: {chat.title}\nID: {chat.id}\n\n"
+        f"রিস্টার্টের পর অটো রিস্টোরের জন্য হোস্টিংয়ে দিন:\nBACKUP_CHANNEL_ID={chat.id}",
+        reply_markup=home_button())
+    await auto_backup(context.bot)
+
+
+async def cmd_backupchannel(update, context):
+    context.user_data["await"] = ("backupch",)
+    current = backup_channel()
+    await update.effective_message.reply_text(
+        f"বর্তমান ব্যাকআপ চ্যানেল: {current or 'সেট করা নেই'}\n\n"
+        "প্রাইভেট চ্যানেলের ID (-100...) পাঠান, বা সেখান থেকে একটি পোস্ট ফরওয়ার্ড করুন।",
+        reply_markup=cancel_button())
+
+
+async def read_document(bot, file_id):
+    tg_file = await bot.get_file(file_id)
+    if BOT_API_URL:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = await tg_file.download_to_drive(Path(tmp) / "backup.json")
+            return Path(path).read_bytes()
+    return bytes(await tg_file.download_as_bytearray())
+
+
+async def restore_on_start(bot):
+    """Only for a brand new database: load the newest pinned backup."""
+    found = []
+    for source in [backup_channel(), *ADMIN_IDS]:
+        if not source:
+            continue
+        try:
+            chat = await bot.get_chat(source)
+            doc = getattr(chat.pinned_message, "document", None)
+            if doc and (doc.file_name or "").startswith(BACKUP_PREFIX):
+                found.append(parse_backup(await read_document(bot, doc.file_id)))
+        except (TelegramError, ValueError, OSError) as e:
+            log.warning("Auto restore failed for %s: %s", source, e)
+    if not found:
+        return
+    data = max(found, key=lambda d: d["created"])
+    apply_backup(data)
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, f"♻️ Auto restore সম্পন্ন: {len(data['channels'])} channel(s)")
+        except TelegramError as e:
+            log.warning("Could not notify: %s", e)
+
+
+async def cmd_backup(update, context):
+    await update.effective_message.reply_text(await deliver_backup(context.bot), reply_markup=home_button())
+
+
+async def cmd_restore(update, context):
+    context.user_data["await"] = ("restore",)
+    await update.effective_message.reply_text(
+        "♻️ ব্যাকআপ ফাইলটি (.json) পাঠান বা ফরওয়ার্ড করুন।", reply_markup=cancel_button())
+
+
+async def on_backup_file(update, context):
+    msg = update.message
+    state = context.user_data.get("await")
+    if not state or state[0] != "restore":
+        await msg.reply_text("রিস্টোর করতে আগে ♻️ Restore চাপুন, তারপর ফাইলটি পাঠান।",
+                             reply_markup=admin_panel())
+        return
+    if (msg.document.file_size or 0) > 10 * 1024 * 1024:
+        await msg.reply_text("❌ File too large.")
+        return
+    try:
+        data = parse_backup(await read_document(context.bot, msg.document.file_id))
+        apply_backup(data)
+    except (ValueError, TelegramError, OSError, sqlite3.Error) as e:
+        await msg.reply_text(f"❌ {e}")
+        return
+    context.user_data.pop("await", None)
+    restore_turbo()
+    await msg.reply_text(f"✅ Restore সম্পন্ন। মোট চ্যানেল: {len(channels())}", reply_markup=home_button())
+    await auto_backup(context.bot)
+
+
 # --------------------------------------------------------------------------- handlers
 
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -796,6 +1040,8 @@ PANEL = [[("📦 Upload Panel", "upload")],
          [("🗑 Remove Channel", "remove"), ("🖼 Set Thumbnail", "thumb")],
          [("⚙️ Settings", "settings"), ("📊 Status", "status")],
          [("📜 History", "history"), ("❓ Help", "help")],
+         [("💾 Backup", "backup"), ("♻️ Restore", "restore")],
+         [("🗄 Backup Channel", "bchannel")],
          [("⛔ Stop All", "stop")]]
 
 HELP = """🤖 Multi-Channel Video Upload Bot
@@ -843,7 +1089,9 @@ async def on_panel(update, context):
         return
     actions = {"upload": show_upload_panel, "channels": cmd_channels, "add": cmd_addchannel,
                "remove": cmd_removechannel, "thumb": cmd_setthumbnail, "settings": cmd_settings,
-               "status": cmd_status, "history": cmd_history, "help": cmd_help, "stop": ask_stop}
+               "status": cmd_status, "history": cmd_history, "help": cmd_help, "stop": ask_stop,
+               "backup": cmd_backup, "restore": cmd_restore,
+               "bchannel": cmd_backupchannel}
     await actions[action](update, context)
 
 
@@ -889,10 +1137,14 @@ async def add_channel(update, context, ref):
     if not ok:
         await update.effective_message.reply_text(f"❌ {chat.title}: {reason}")
         return
+    if chat.id == backup_channel():
+        await update.effective_message.reply_text("❌ এটি ব্যাকআপ চ্যানেল, আপলোড চ্যানেল হিসেবে যোগ করা যাবে না।")
+        return
     run("INSERT OR REPLACE INTO channels VALUES(?,?)", chat.id, chat.title)
     context.user_data.pop("await", None)
     await update.effective_message.reply_text(f"✅ Added: {chat.title}\nID: {chat.id}",
                                               reply_markup=home_button())
+    await auto_backup(context.bot)
 
 
 def parse_ref(text):
@@ -1008,6 +1260,8 @@ async def on_image(update, context):
     if name == "default":
         set_setting("default_enabled", "1")
     await msg.reply_photo(thumb, caption=f"✅ {name.title()} thumbnail saved (preview).")
+    if name == "default":
+        await auto_backup(context.bot)
     if state and state[0] == "job":
         job = get_job(state[1])
         if job and job["status"] == "draft":
@@ -1023,7 +1277,10 @@ async def on_text(update, context):
     if not state:
         await cmd_admin(update, context)
         return
-    if state[0] == "channel":
+    if state[0] == "backupch":
+        origin = getattr(msg.forward_origin, "chat", None)
+        await set_backup_channel(update, context, origin.id if origin else parse_ref(msg.text))
+    elif state[0] == "channel":
         origin = getattr(msg.forward_origin, "chat", None)
         await add_channel(update, context, origin.id if origin else parse_ref(msg.text))
     elif state[0] == "caption":
@@ -1081,10 +1338,26 @@ async def on_callback(update, context):
         await on_batch(update, context)
         return
 
-    if parts[0] == "rm":
-        run("DELETE FROM channels WHERE chat_id=?", int(parts[1]))
-        await query.answer("Removed")
-        await edit(query, "✅ Channel removed.")
+    if parts[0] == "rm":            # ask first
+        row = q1("SELECT * FROM channels WHERE chat_id=?", int(parts[1]))
+        await query.answer()
+        if not row:
+            await edit(query, "এই চ্যানেলটি আগেই রিমুভ হয়েছে।", home_button())
+            return
+        await edit(query, f"শুধু এই চ্যানেলটি রিমুভ করবেন?\n\n📢 {row['title']}", kb([
+            [btn("🗑 হ্যাঁ, রিমুভ করুন", f"rmy:{row['chat_id']}")],
+            [btn("⬅️ না", "a:remove")]]))
+        return
+
+    if parts[0] == "rmy":           # delete exactly this one channel
+        row = q1("SELECT * FROM channels WHERE chat_id=?", int(parts[1]))
+        cur = run("DELETE FROM channels WHERE chat_id=?", int(parts[1]))
+        await query.answer("Removed" if cur.rowcount else "Already removed")
+        name = row["title"] if row else "Channel"
+        left = "\n".join(f"• {c['title']}" for c in channels()) or "(নেই)"
+        await edit(query, f"✅ রিমুভ হয়েছে: {name}\n\nবাকি চ্যানেল:\n{left}"[:4000], home_button())
+        if cur.rowcount:
+            await auto_backup(context.bot)
         return
 
     if parts[0] == "s":
@@ -1108,6 +1381,7 @@ async def on_callback(update, context):
             await query.message.reply_text("🖼 Send a JPEG image.")
             return
         await edit(query, *settings_menu())
+        await auto_backup(context.bot)
         return
 
     job_id, action = int(parts[1]), parts[2]
@@ -1239,6 +1513,8 @@ async def on_error(update, context):
 # --------------------------------------------------------------------------- startup
 
 async def post_init(app: Application):
+    if app.bot_data.pop("fresh_db", False):
+        await restore_on_start(app.bot)
     stuck = q("SELECT * FROM jobs WHERE status IN ('queued','processing')")
     for job in stuck:
         interrupt(job["id"])
@@ -1286,6 +1562,7 @@ def main():
         raise SystemExit("Set BOT_TOKEN and ADMIN_ID in .env or environment variables.")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(DATA_DIR / "tmp", ignore_errors=True)
+    fresh = not (DATA_DIR / "bot.db").exists()
     init_db(DATA_DIR / "bot.db")
 
     builder = (ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown)
@@ -1294,11 +1571,13 @@ def main():
         builder = (builder.base_url(f"{BOT_API_URL}/bot")
                    .base_file_url(f"{BOT_API_URL}/file/bot").local_mode(True))
     app = builder.build()
+    app.bot_data["fresh_db"] = fresh
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler(["start", "admin"], cmd_admin, filters=filters.UpdateType.MESSAGE))
     new = filters.UpdateType.MESSAGE
     # A forwarded post while adding a channel may contain media, so this check comes first.
+    app.add_handler(MessageHandler(new & filters.Document.FileExtension("json"), on_backup_file))
     app.add_handler(MessageHandler(new & filters.FORWARDED, on_forward))
     app.add_handler(MessageHandler(new & filters.VIDEO, on_video))
     app.add_handler(MessageHandler(new & (filters.PHOTO | filters.Document.IMAGE), on_image))
@@ -1314,7 +1593,9 @@ async def on_forward(update, context):
     msg = update.message
     state = context.user_data.get("await")
     origin = getattr(msg.forward_origin, "chat", None)
-    if state and state[0] == "channel" and origin:
+    if state and state[0] == "backupch" and origin:
+        await set_backup_channel(update, context, origin.id)
+    elif state and state[0] == "channel" and origin:
         await add_channel(update, context, origin.id)
     elif msg.video:
         await on_video(update, context)
