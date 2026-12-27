@@ -43,10 +43,10 @@ def load_env(path=Path(__file__).with_name(".env")):
 
 
 load_env()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_ID", "").split(",") if x.strip().isdigit()}
+BOT_TOKEN = os.getenv("BOT_TOKEN", "5848608501:AAH0mSUzkBL850Vx452D9s17J5oRowd4gM4")
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_ID", "1686274364").split(",") if x.strip().isdigit()}
 BOT_API_URL = os.getenv("BOT_API_URL", "").rstrip("/")   # optional Local Bot API server
-BACKUP_CHANNEL_ID = os.getenv("BACKUP_CHANNEL_ID", "").strip()   # optional backup channel
+BACKUP_CHANNEL_ID = os.getenv("BACKUP_CHANNEL_ID", "-1004427032466").strip()   # optional backup channel
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 RAM_TOTAL_GB = float(os.getenv("RAM_TOTAL_GB") or 3)    # your plan or phone RAM
 DOWNLOAD_LIMIT = (2000 if BOT_API_URL else 20) * 1024 * 1024
